@@ -1,0 +1,81 @@
+name: Update JumpBlocker Feed
+on:
+  schedule:
+    - cron: '0 */4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build-feed:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch Abuse.ch Feeds
+        env:
+          KEY: ${{ secrets.ABUSE_API_KEY }}
+        run: |
+          python3 - << 'EOF'
+          import os, json, urllib.request
+          key = os.environ.get("KEY", "").strip()
+          sha256, ips, domains = set(), set(), set()
+
+          u_baz = "https://mb-api." + "abuse.ch/api/v1/"
+          u_tfx = "https://threatfox-api." + "abuse.ch/api/v1/"
+          u_uhs = "https://urlhaus-api." + "abuse.ch/v1/urls/recent/limit/500/"
+
+          try:
+              req = urllib.request.Request(
+                  u_baz,
+                  data=b"query=get_recent&selector=100",
+                  headers={"Auth-Key": key}
+              )
+              res = json.loads(urllib.request.urlopen(req).read())
+              for x in res.get("data", []):
+                  if x.get("sha256_hash"):
+                      sha256.add(x["sha256_hash"].lower())
+          except Exception as e:
+              print("Bazaar:", e)
+
+          try:
+              req = urllib.request.Request(
+                  u_tfx,
+                  data=b'{"query":"get_iocs","days":1}',
+                  headers={"Auth-Key": key}
+              )
+              res = json.loads(urllib.request.urlopen(req).read())
+              for x in res.get("data", []):
+                  ioc, t = x.get("ioc", ""), x.get("ioc_type", "")
+                  if t == "ip:port":
+                      ips.add(ioc.split(":")[0])
+                  elif t in ("domain", "url"):
+                      domains.add(ioc.lower())
+          except Exception as e:
+              print("ThreatFox:", e)
+
+          try:
+              req = urllib.request.Request(
+                  u_uhs,
+                  headers={"Auth-Key": key}
+              )
+              res = json.loads(urllib.request.urlopen(req).read())
+              for x in res.get("urls", []):
+                  if x.get("url"):
+                      domains.add(x["url"].lower())
+          except Exception as e:
+              print("URLhaus:", e)
+
+          with open("feed.json", "w") as f:
+              json.dump({
+                  "sha256": sorted(list(sha256)),
+                  "ips": sorted(list(ips)),
+                  "domains": sorted(list(domains))
+              }, f)
+          print(f"OK: {len(sha256)} hashes, {len(ips)} IPs, {len(domains)} doms")
+          EOF
+      - name: Commit feed.json
+        run: |
+          git config user.name "JumpBlocker Bot"
+          git config user.email "bot@jumpblocker.local"
+          git add feed.json
+          git diff --staged --quiet || git commit -m "Auto-update feed"
+          git push
